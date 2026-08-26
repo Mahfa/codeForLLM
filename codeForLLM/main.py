@@ -45,7 +45,6 @@ def is_ignored(rel_path, is_dir, active_specs):
 
 # Variable / field names which strongly indicate that the value is sensitive.
 SECRET_NAME_RE = re.compile(
-    r"(?ix)"
     r"(?:"
     r"password|passwd|pwd|"
     r"secret|client_secret|app_secret|"
@@ -64,7 +63,8 @@ SECRET_NAME_RE = re.compile(
     r"id[_-]?token|"
     r"session[_-]?token|"
     r"cookie"
-    r")"
+    r")",
+    re.I | re.X,
 )
 
 # PEM private keys / certificates containing private key material.
