@@ -68,6 +68,7 @@ SECRET_NAME_PATTERN = (
     r"password|passwd|pwd|"
     r"secret|client_secret|app_secret|"
     r"api[_-]?key|apikey|"
+    r"app[_-]?key|"
     r"access[_-]?key|access[_-]?token|"
     r"auth[_-]?token|authorization|"
     r"bearer|"
@@ -81,22 +82,48 @@ SECRET_NAME_PATTERN = (
     r"refresh[_-]?token|"
     r"id[_-]?token|"
     r"session[_-]?token|"
-    r"cookie"
+    r"cookie|"
+    # Ad / monetization / unit IDs (AdMob, Appodeal, etc.)
+    # Require a meaningful prefix so plain "id" does not match.
+    r"(?:ad|banner|interstitial|rewarded|native|app[_-]?open)[_-]?(?:unit[_-]?)?id|"
+    r"ad[_-]?unit(?:[_-]?id)?|"
+    r"unit[_-]?id|"
+    r"placement[_-]?id|"
+    r"publisher[_-]?id|"
+    r"admob[_-]?(?:app[_-]?)?id"
     r")"
 )
 
 
-# Variable / field assignments:
+# Variable / field assignments, including multi-line ternaries:
 #
-# password = "secret"
-# API_KEY: "secret"
-# client_secret => "secret"
+# password = "..."
+# API_KEY: "..."
+# client_secret => "..."
+# homePageBannerUnitId = Platform.isAndroid ? 'ca-app-pub-...' : '...'
 ASSIGNMENT_SECRET_RE = re.compile(
     r"(?P<prefix>"
     r"(?P<name>" + SECRET_NAME_PATTERN + r")"
     r"(?P<separator>\s*(?:=|:|=>)\s*)"
     r")"
-    r"(?P<quote>['\"])(?P<value>.*?)(?P=quote)",
+    # Allow a limited amount of intermediate expression on the same logical line
+    # (Platform.isAndroid ?  etc.). Value itself stays on one line.
+    r"(?:[^'\"\n]{0,200})?"
+    r"(?P<quote>['\"])(?P<value>[^'\"\n]*)(?P=quote)",
+    re.IGNORECASE,
+)
+
+
+# Named arguments in function / method calls:
+#
+# Appodeal.initialize(appKey: "...", ...)
+# someCall(apiKey = '...')
+NAMED_ARG_SECRET_RE = re.compile(
+    r"(?P<name>" + SECRET_NAME_PATTERN + r")"
+    r"\s*[:=]\s*"
+    # Optional short intermediate expression, then a single-line quoted value
+    r"(?:[^'\"\n]{0,120})?"
+    r"(?P<quote>['\"])(?P<value>[^'\"\n]*)(?P=quote)",
     re.IGNORECASE,
 )
 
@@ -104,8 +131,8 @@ ASSIGNMENT_SECRET_RE = re.compile(
 # Environment-style assignments:
 #
 # API_KEY=abc123
-# PASSWORD="abc123"
-# SECRET='abc123'
+# PASSWORD="..."
+# SECRET='...'
 ENV_SECRET_RE = re.compile(
     r"(?P<name>"
     r"^[ \t]*"
@@ -156,6 +183,13 @@ GOOGLE_API_KEY_RE = re.compile(
 )
 
 
+# Google AdMob / Ad Manager unit & app IDs.
+ADMOB_RE = re.compile(
+    r"\bca-app-pub-\d+/\d+\b",
+    re.IGNORECASE,
+)
+
+
 # GitHub tokens.
 GITHUB_TOKEN_RE = re.compile(
     r"\b(?:"
@@ -190,6 +224,13 @@ URL_CREDENTIAL_RE = re.compile(
 )
 
 
+# Long opaque quoted strings that look like SDK / app keys.
+# Conservative length (≥ 40) to keep false positives low.
+OPAQUE_KEY_RE = re.compile(
+    r"(['\"])([A-Za-z0-9+/_-]{40,})(['\"])",
+)
+
+
 def _redaction_for_name(name):
     """Return an appropriate redaction placeholder."""
     normalized = re.sub(
@@ -204,7 +245,11 @@ def _redaction_for_name(name):
     if "username" in normalized or normalized == "user":
         return "<REDACTED_USERNAME>"
 
-    if "apikey" in normalized or "accesskey" in normalized:
+    if (
+        "apikey" in normalized
+        or "accesskey" in normalized
+        or "appkey" in normalized
+    ):
         return "<REDACTED_API_KEY>"
 
     if "privatekey" in normalized or "signingkey" in normalized:
@@ -228,6 +273,15 @@ def _redaction_for_name(name):
     if "url" in normalized:
         return "<REDACTED_CREDENTIAL_URL>"
 
+    if (
+        "unitid" in normalized
+        or "adunit" in normalized
+        or "placementid" in normalized
+        or "publisherid" in normalized
+        or "admob" in normalized
+    ):
+        return "<REDACTED_AD_UNIT_ID>"
+
     return "<REDACTED_SENSITIVE_VALUE>"
 
 
@@ -249,15 +303,20 @@ def sanitize_secrets(content):
     )
 
     # -----------------------------------------------------------------------
-    # Named assignments
+    # Named assignments (including multi-line ternaries)
     # -----------------------------------------------------------------------
 
     def replace_assignment(match):
         name = match.group("name")
         quote = match.group("quote")
-
+        full = match.group(0)
+        # prefix = name + separator; keep any intermediate expression
+        # that sits between the separator and the opening quote.
+        after_prefix = full[len(match.group("prefix")):]
+        intermediate = after_prefix.split(quote, 1)[0]
         return (
             match.group("prefix")
+            + intermediate
             + quote
             + _redaction_for_name(name)
             + quote
@@ -265,6 +324,29 @@ def sanitize_secrets(content):
 
     content = ASSIGNMENT_SECRET_RE.sub(
         replace_assignment,
+        content,
+    )
+
+    # -----------------------------------------------------------------------
+    # Named arguments in calls (appKey: "...", apiKey = '...')
+    # -----------------------------------------------------------------------
+
+    def replace_named_arg(match):
+        name = match.group("name")
+        quote = match.group("quote")
+        full = match.group(0)
+        after_name = full[len(name):]
+        sep_and_ws = after_name.split(quote, 1)[0]
+        return (
+            name
+            + sep_and_ws
+            + quote
+            + _redaction_for_name(name)
+            + quote
+        )
+
+    content = NAMED_ARG_SECRET_RE.sub(
+        replace_named_arg,
         content,
     )
 
@@ -301,7 +383,7 @@ def sanitize_secrets(content):
     )
 
     # -----------------------------------------------------------------------
-    # Known token formats
+    # Known token / key formats
     # -----------------------------------------------------------------------
 
     content = JWT_RE.sub(
@@ -316,6 +398,11 @@ def sanitize_secrets(content):
 
     content = GOOGLE_API_KEY_RE.sub(
         "<REDACTED_GOOGLE_API_KEY>",
+        content,
+    )
+
+    content = ADMOB_RE.sub(
+        "<REDACTED_AD_UNIT_ID>",
         content,
     )
 
@@ -338,6 +425,16 @@ def sanitize_secrets(content):
             match.group("prefix")
             + "<REDACTED_PASSWORD>"
             + match.group("suffix"),
+        content,
+    )
+
+    # -----------------------------------------------------------------------
+    # Long opaque quoted keys (SDK app keys, etc.)
+    # Applied last so more specific patterns win.
+    # -----------------------------------------------------------------------
+
+    content = OPAQUE_KEY_RE.sub(
+        lambda m: m.group(1) + "<REDACTED_API_KEY>" + m.group(3),
         content,
     )
 
