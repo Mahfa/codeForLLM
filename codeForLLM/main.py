@@ -1,5 +1,6 @@
 import os
 import argparse
+import re
 from pathlib import Path
 import pathspec
 
@@ -38,7 +39,187 @@ def is_ignored(rel_path, is_dir, active_specs):
 
     return False
 
-def generate_markdown(source_dir, output_file):
+# ---------------------------------------------------------------------------
+# Secret / credential redaction
+# ---------------------------------------------------------------------------
+
+# Variable / field names which strongly indicate that the value is sensitive.
+SECRET_NAME_RE = re.compile(
+    r"(?ix)"
+    r"(?:"
+    r"password|passwd|pwd|"
+    r"secret|client_secret|app_secret|"
+    r"api[_-]?key|apikey|"
+    r"access[_-]?key|access[_-]?token|"
+    r"auth[_-]?token|authorization|"
+    r"bearer|"
+    r"private[_-]?key|"
+    r"signing[_-]?key|"
+    r"encryption[_-]?key|"
+    r"credential|credentials|"
+    r"database[_-]?url|db[_-]?url|"
+    r"connection[_-]?string|"
+    r"webhook[_-]?secret|"
+    r"refresh[_-]?token|"
+    r"id[_-]?token|"
+    r"session[_-]?token|"
+    r"cookie"
+    r")"
+)
+
+# PEM private keys / certificates containing private key material.
+PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |ED25519 )?PRIVATE KEY-----"
+    r".*?"
+    r"-----END (?:RSA |EC |OPENSSH |DSA |ED25519 )?PRIVATE KEY-----",
+    re.I | re.S,
+)
+
+# Common token formats.
+JWT_RE = re.compile(
+    r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b"
+)
+
+AWS_ACCESS_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+GOOGLE_API_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b")
+GITHUB_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"
+)
+SLACK_TOKEN_RE = re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")
+
+# Basic quoted-value assignment:
+#   password = "..."
+#   API_KEY: '...'
+#   "client_secret": "..."
+# It deliberately requires a sensitive-looking name.
+ASSIGNMENT_SECRET_RE = re.compile(
+    r"(?P<prefix>"
+    r"(?P<name>"
+    + SECRET_NAME_RE.pattern
+    + r")"
+    r"(?P<separator>\s*(?:=|:|=>)\s*)"
+    r")"
+    r"(?P<quote>['\"])(?P<value>.*?)(?P=quote)",
+    re.I,
+)
+
+# Environment-style values:
+#   API_KEY=abc123
+#   PASSWORD="abc123"
+ENV_SECRET_RE = re.compile(
+    r"(?P<name>^[ \t]*(?:" + SECRET_NAME_RE.pattern + r")[ \t]*)"
+    r"(?P<separator>=)[ \t]*"
+    r"(?P<quote>['\"]?)(?P<value>[^\r\n#'\"]+)(?P=quote)"
+    r"(?P<comment>[ \t]*(?:#.*)?)$",
+    re.I | re.M,
+)
+
+# Authorization headers.
+BEARER_RE = re.compile(
+    r"(?i)(\bBearer\s+)[A-Za-z0-9._~+/=-]{8,}"
+)
+
+# Credentials embedded in URLs:
+#   https://user:password@example.com
+URL_CREDENTIAL_RE = re.compile(
+    r"(?P<prefix>https?://[^/\s:@]+:)"
+    r"(?P<secret>[^@\s]+)"
+    r"(?P<suffix>@)",
+    re.I,
+)
+
+
+def _redaction_for_name(name):
+    """Return a human-readable placeholder based on the credential name."""
+    normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+
+    if "password" in normalized or normalized in {"passwd", "pwd"}:
+        return "<REDACTED_PASSWORD>"
+    if "username" in normalized or normalized == "user":
+        return "<REDACTED_USERNAME>"
+    if "apikey" in normalized or "accesskey" in normalized:
+        return "<REDACTED_API_KEY>"
+    if "privatekey" in normalized or "signingkey" in normalized:
+        return "<REDACTED_PRIVATE_KEY>"
+    if "secret" in normalized:
+        return "<REDACTED_SECRET>"
+    if "bearer" in normalized or "authorization" in normalized:
+        return "<REDACTED_BEARER_TOKEN>"
+    if "token" in normalized:
+        return "<REDACTED_TOKEN>"
+    if "cookie" in normalized:
+        return "<REDACTED_COOKIE>"
+    if "credential" in normalized:
+        return "<REDACTED_CREDENTIAL>"
+    if "url" in normalized:
+        return "<REDACTED_CREDENTIAL_URL>"
+
+    return "<REDACTED_SENSITIVE_VALUE>"
+
+
+def sanitize_secrets(content):
+    """
+    Remove secrets and credentials from source code before putting it into
+    the generated Markdown file.
+
+    The original source files are never modified.
+    """
+    # Private keys must be handled first because they can span many lines.
+    content = PEM_PRIVATE_KEY_RE.sub("<REDACTED_PRIVATE_KEY>", content)
+
+    # Named assignments such as password="..." or api_key: "...".
+    def replace_assignment(match):
+        name = match.group("name")
+        quote = match.group("quote")
+        return (
+            match.group("prefix")
+            + quote
+            + _redaction_for_name(name)
+            + quote
+        )
+
+    content = ASSIGNMENT_SECRET_RE.sub(replace_assignment, content)
+
+    # .env / shell-style assignments.
+    def replace_env(match):
+        name = match.group("name").strip()
+        quote = match.group("quote")
+        return (
+            name
+            + match.group("separator")
+            + quote
+            + _redaction_for_name(name)
+            + quote
+            + match.group("comment")
+        )
+
+    content = ENV_SECRET_RE.sub(replace_env, content)
+
+    # HTTP Authorization: Bearer <token>
+    content = BEARER_RE.sub(
+        lambda m: m.group(1) + "<REDACTED_BEARER_TOKEN>",
+        content,
+    )
+
+    # Known token/key formats even if they are not assigned to a variable.
+    content = JWT_RE.sub("<REDACTED_JWT>", content)
+    content = AWS_ACCESS_KEY_RE.sub("<REDACTED_AWS_ACCESS_KEY>", content)
+    content = GOOGLE_API_KEY_RE.sub("<REDACTED_GOOGLE_API_KEY>", content)
+    content = GITHUB_TOKEN_RE.sub("<REDACTED_GITHUB_TOKEN>", content)
+    content = SLACK_TOKEN_RE.sub("<REDACTED_SLACK_TOKEN>", content)
+
+    # Passwords/tokens embedded in URLs.
+    content = URL_CREDENTIAL_RE.sub(
+        lambda m: m.group("prefix")
+        + "<REDACTED_PASSWORD>"
+        + m.group("suffix"),
+        content,
+    )
+
+    return content
+
+
+def generate_markdown(source_dir, output_file, redact_secrets=True):
     source_path = Path(source_dir).resolve()
     active_specs = {}
 
@@ -83,6 +264,11 @@ def generate_markdown(source_dir, output_file):
                     with open(file_path, 'r', encoding='utf-8') as in_f:
                         content = in_f.read()
 
+                    # Redact secrets only in the generated Markdown.
+                    # The original source file is never modified.
+                    if redact_secrets:
+                        content = sanitize_secrets(content)
+
                     ext = file_path.suffix.lstrip('.') or 'text'
 
                     out_f.write(f"### `{file_rel_path.as_posix()}`\n\n")
@@ -101,6 +287,7 @@ def main():
     parser = argparse.ArgumentParser(description="Convert a source code directory to a Markdown file.")
     parser.add_argument("directory", help="The source code directory to scan")
     parser.add_argument("-o", "--output", default="codebase.md", help="The output file")
+    parser.add_argument("--no-redact", action="store_true", help="Do not redact secrets from the generated Markdown")
 
     args = parser.parse_args()
 
@@ -109,7 +296,7 @@ def main():
         return
 
     print(f"Scanning {args.directory}...")
-    generate_markdown(args.directory, args.output)
+    generate_markdown(args.directory, args.output, redact_secrets=not args.no_redact)
     print(f"Done! Created {args.output}")
 
 if __name__ == "__main__":
