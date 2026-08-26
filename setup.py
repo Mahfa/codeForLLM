@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name="codeForLLM",
-    version="1.7.0",
+    version="1.8.0",
     packages=find_packages(),
     install_requires=[
         "pathspec", # Added to parse .gitignore files

@@ -66,7 +66,7 @@ def is_ignored(rel_path, is_dir, active_specs):
 SECRET_NAME_PATTERN = (
     r"(?:"
     r"password|passwd|pwd|"
-    r"secret|client_secret|app_secret|"
+    r"secret|client[_-]?secret|app[_-]?secret|"
     r"api[_-]?key|apikey|"
     r"app[_-]?key|"
     r"access[_-]?key|access[_-]?token|"
@@ -83,6 +83,9 @@ SECRET_NAME_PATTERN = (
     r"id[_-]?token|"
     r"session[_-]?token|"
     r"cookie|"
+    # OAuth / social
+    r"client[_-]?id|"
+    r"app[_-]?id|"
     # Ad / monetization / unit IDs (AdMob, Appodeal, etc.)
     # Require a meaningful prefix so plain "id" does not match.
     r"(?:ad|banner|interstitial|rewarded|native|app[_-]?open)[_-]?(?:unit[_-]?)?id|"
@@ -95,7 +98,8 @@ SECRET_NAME_PATTERN = (
 )
 
 
-# Variable / field assignments, including multi-line ternaries:
+# Variable / field assignments (bare names), including short intermediate
+# expressions on the same line (ternaries, etc.):
 #
 # password = "..."
 # API_KEY: "..."
@@ -106,10 +110,20 @@ ASSIGNMENT_SECRET_RE = re.compile(
     r"(?P<name>" + SECRET_NAME_PATTERN + r")"
     r"(?P<separator>\s*(?:=|:|=>)\s*)"
     r")"
-    # Allow a limited amount of intermediate expression on the same logical line
-    # (Platform.isAndroid ?  etc.). Value itself stays on one line.
     r"(?:[^'\"\n]{0,200})?"
     r"(?P<quote>['\"])(?P<value>[^'\"\n]*)(?P=quote)",
+    re.IGNORECASE,
+)
+
+
+# JSON / appsettings-style quoted keys:
+#
+# "Password": "..."
+# "ConnectionString": "mongodb://..."
+# "ClientSecret": "..."
+JSON_SECRET_RE = re.compile(
+    r'(?P<prefix>"(?P<name>' + SECRET_NAME_PATTERN + r')"\s*:\s*)'
+    r'(?P<quote>["\'])(?P<value>[^"\'\n]*)(?P=quote)',
     re.IGNORECASE,
 )
 
@@ -121,23 +135,26 @@ ASSIGNMENT_SECRET_RE = re.compile(
 NAMED_ARG_SECRET_RE = re.compile(
     r"(?P<name>" + SECRET_NAME_PATTERN + r")"
     r"\s*[:=]\s*"
-    # Optional short intermediate expression, then a single-line quoted value
     r"(?:[^'\"\n]{0,120})?"
     r"(?P<quote>['\"])(?P<value>[^'\"\n]*)(?P=quote)",
     re.IGNORECASE,
 )
 
 
-# Environment-style assignments:
+# Environment-style assignments (including docker-compose / .NET hierarchical):
 #
-# API_KEY=abc123
-# PASSWORD="..."
-# SECRET='...'
+# PASSWORD=secret
+# MongoDbSettings__ConnectionString=mongodb://user:pass@host/db
+# RabbitMQSettings__Password=password
+# - ASPNETCORE_...=...
 ENV_SECRET_RE = re.compile(
+    r"(?P<prefix>"
+    r"^[ \t]*(?:-\s*)?"                     # optional YAML list dash
     r"(?P<name>"
-    r"^[ \t]*"
-    + SECRET_NAME_PATTERN
-    + r"[ \t]*"
+    r"[A-Za-z0-9_.-]*?"                     # optional prefix (MongoDbSettings__)
+    + SECRET_NAME_PATTERN +
+    r")"
+    r"[ \t]*"
     r")"
     r"(?P<separator>=)"
     r"[ \t]*"
@@ -213,11 +230,15 @@ BEARER_RE = re.compile(
 )
 
 
-# Credentials embedded in URLs:
+# Credentials embedded in URLs (http, https, mongodb, amqp, redis, postgres, …):
 #
 # https://user:password@example.com
+# mongodb://user:pass@host:27017/db
 URL_CREDENTIAL_RE = re.compile(
-    r"(?P<prefix>https?://[^/\s:@]+:)"
+    r"(?P<prefix>"
+    r"(?:https?|mongodb(?:\+srv)?|amqps?|rediss?|postgres(?:ql)?|mysql|ftp|sftp|ssh)"
+    r"://[^/\s:@]+:"
+    r")"
     r"(?P<secret>[^@\s]+)"
     r"(?P<suffix>@)",
     re.IGNORECASE,
@@ -270,8 +291,11 @@ def _redaction_for_name(name):
     if "credential" in normalized:
         return "<REDACTED_CREDENTIAL>"
 
-    if "url" in normalized:
-        return "<REDACTED_CREDENTIAL_URL>"
+    if "connectionstring" in normalized or "url" in normalized:
+        return "<REDACTED_CONNECTION_STRING>"
+
+    if "clientid" in normalized or "appid" in normalized:
+        return "<REDACTED_CLIENT_ID>"
 
     if (
         "unitid" in normalized
@@ -303,7 +327,26 @@ def sanitize_secrets(content):
     )
 
     # -----------------------------------------------------------------------
-    # Named assignments (including multi-line ternaries)
+    # JSON / appsettings quoted keys  ("Password": "...", "ConnectionString": "...")
+    # -----------------------------------------------------------------------
+
+    def replace_json(match):
+        name = match.group("name")
+        quote = match.group("quote")
+        return (
+            match.group("prefix")
+            + quote
+            + _redaction_for_name(name)
+            + quote
+        )
+
+    content = JSON_SECRET_RE.sub(
+        replace_json,
+        content,
+    )
+
+    # -----------------------------------------------------------------------
+    # Named assignments (including short intermediate expressions)
     # -----------------------------------------------------------------------
 
     def replace_assignment(match):
@@ -351,15 +394,14 @@ def sanitize_secrets(content):
     )
 
     # -----------------------------------------------------------------------
-    # Environment variables
+    # Environment variables (docker-compose, .NET hierarchical, .env, …)
     # -----------------------------------------------------------------------
 
     def replace_env(match):
-        name = match.group("name").strip()
+        name = match.group("name")
         quote = match.group("quote")
-
         return (
-            name
+            match.group("prefix")
             + match.group("separator")
             + quote
             + _redaction_for_name(name)
@@ -417,7 +459,7 @@ def sanitize_secrets(content):
     )
 
     # -----------------------------------------------------------------------
-    # Passwords embedded in URLs
+    # Passwords / credentials embedded in URLs (mongodb://, amqp://, …)
     # -----------------------------------------------------------------------
 
     content = URL_CREDENTIAL_RE.sub(
