@@ -23,7 +23,7 @@ The resulting Markdown file contains the source tree as Markdown code blocks, ma
 
 ## Installation
 
-If the project is hosted on GitHub, it can be installed directly with pip:
+it can be installed directly with pip:
 
 ```bash
 python3 -m pip install "git+https://github.com/Mahfa/codeForLLM.git"
