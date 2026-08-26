@@ -1,4 +1,3 @@
-````python
 import os
 import argparse
 import re
